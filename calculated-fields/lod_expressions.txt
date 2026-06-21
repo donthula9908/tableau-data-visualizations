@@ -1,0 +1,165 @@
+// ─────────────────────────────────────────────────────────────────
+// Tableau LOD (Level of Detail) Expressions
+// Used in: Supply Chain & Customer Behavior dashboards
+// Connected to: Snowflake (live), Redshift (live)
+// ─────────────────────────────────────────────────────────────────
+
+
+// ── FIXED LOD ─────────────────────────────────────────────────────
+// Compute aggregation at a fixed grain, ignoring view filters
+// Useful for benchmark values, customer-level totals, market share
+
+
+// Total customer revenue regardless of product/date filter
+[Customer Total Revenue (All Time)] =
+{ FIXED [Customer ID] : SUM([Net Revenue]) }
+
+
+// Customer's first order date (used for cohort assignment)
+[Customer First Order Date] =
+{ FIXED [Customer ID] : MIN([Order Date]) }
+
+
+// Customer acquisition cohort (month-year of first order)
+[Acquisition Cohort] =
+DATETRUNC('month', [Customer First Order Date])
+
+
+// Number of orders per customer (for segmentation)
+[Customer Order Count] =
+{ FIXED [Customer ID] : COUNTD([Order ID]) }
+
+
+// Customer segment: 1=New, 2=Repeat, 3=Loyal
+[Customer Segment] =
+IF [Customer Order Count] = 1 THEN "New"
+ELSEIF [Customer Order Count] <= 5 THEN "Repeat"
+ELSE "Loyal"
+END
+
+
+// Product-level revenue share within category (independent of region filter)
+[Product Revenue in Category] =
+{ FIXED [Category], [Product Name] : SUM([Net Revenue]) }
+
+[Category Total Revenue] =
+{ FIXED [Category] : SUM([Net Revenue]) }
+
+[Product Revenue Share %] =
+[Product Revenue in Category] / [Category Total Revenue]
+
+
+// Supplier OTIF rate regardless of product filter
+[Supplier OTIF %] =
+{ FIXED [Supplier Name] :
+    SUM(IF [Delivered On Time] AND [Delivered In Full]
+        THEN 1 ELSE 0 END) / COUNT([Order ID])
+}
+
+
+// ── INCLUDE LOD ───────────────────────────────────────────────────
+// Add granularity beyond what's in the view
+// Useful for averages of averages, per-customer per-region calcs
+
+
+// Average orders per customer within the selected region
+[Avg Orders per Customer in Region] =
+{ INCLUDE [Customer ID] : COUNTD([Order ID]) }
+// Then average this in the view: AVG([Avg Orders per Customer in Region])
+
+
+// Average daily sales per store (then avg across stores in the view)
+[Store Daily Revenue] =
+{ INCLUDE [Store ID], [Order Date] : SUM([Net Revenue]) }
+// Average in view: AVG([Store Daily Revenue])
+
+
+// ── EXCLUDE LOD ───────────────────────────────────────────────────
+// Remove granularity from the current view
+// Useful for "all others" benchmarks when a dimension is in the view
+
+
+// National average revenue (exclude Region from the context)
+// Use as a reference line when Region is on rows
+[National Average Revenue] =
+{ EXCLUDE [Region] : AVG([Net Revenue]) }
+
+
+// Category average margin (exclude Product from context)
+// Reference line on product-level margin bar chart
+[Category Avg Margin %] =
+{ EXCLUDE [Product Name] : AVG([Gross Margin %]) }
+
+
+// ── COHORT RETENTION ──────────────────────────────────────────────
+// Month 0 = acquisition month; Month N = months since first order
+
+[Months Since First Order] =
+DATEDIFF('month', [Acquisition Cohort], DATETRUNC('month', [Order Date]))
+
+[Active in Period] =
+{ FIXED [Customer ID], [Months Since First Order] :
+    IF COUNTD([Order ID]) > 0 THEN 1 ELSE 0 END
+}
+
+[Cohort Size] =
+{ FIXED [Acquisition Cohort] : COUNTD([Customer ID]) }
+
+[Retained Customers] =
+{ FIXED [Acquisition Cohort], [Months Since First Order] :
+    SUM([Active in Period])
+}
+
+[Retention Rate %] =
+[Retained Customers] / [Cohort Size]
+
+
+// ── SUPPLY CHAIN CALCS ────────────────────────────────────────────
+
+// Inventory Turnover (higher = better)
+[Inventory Turnover] =
+SUM([COGS]) / AVG([Avg Inventory Value])
+
+
+// Days Inventory Outstanding
+[Days Inventory Outstanding] =
+365 / [Inventory Turnover]
+
+
+// On-Time In-Full (OTIF %)
+[On Time] =
+IF [Actual Delivery Date] <= [Promised Delivery Date] THEN 1 ELSE 0 END
+
+[In Full] =
+IF [Delivered Quantity] >= [Ordered Quantity] THEN 1 ELSE 0 END
+
+[OTIF] =
+IF [On Time] = 1 AND [In Full] = 1 THEN 1 ELSE 0 END
+
+[OTIF %] =
+SUM([OTIF]) / COUNT([Order ID])
+
+
+// Supplier Lead Time (days from PO to delivery)
+[Lead Time Days] =
+DATEDIFF('day', [PO Date], [Actual Delivery Date])
+
+[Avg Supplier Lead Time] =
+{ FIXED [Supplier Name] : AVG([Lead Time Days]) }
+
+
+// ── DATE & PERIOD HELPERS ─────────────────────────────────────────
+
+// Period-over-period selector (use with Period Parameter)
+[Selected Period Revenue] =
+IF [Period Parameter] = "MTD" THEN
+    IF DATETRUNC('month', [Order Date]) = DATETRUNC('month', TODAY()) THEN [Net Revenue] END
+ELSEIF [Period Parameter] = "QTD" THEN
+    IF DATETRUNC('quarter', [Order Date]) = DATETRUNC('quarter', TODAY()) THEN [Net Revenue] END
+ELSEIF [Period Parameter] = "YTD" THEN
+    IF YEAR([Order Date]) = YEAR(TODAY()) THEN [Net Revenue] END
+END
+
+// Dynamic bin size controlled by parameter
+[Bin Assignment] =
+INT([Net Revenue] / [Bin Size Parameter]) * [Bin Size Parameter]
